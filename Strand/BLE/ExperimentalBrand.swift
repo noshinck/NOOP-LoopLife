@@ -21,6 +21,7 @@ public enum ExperimentalBrand: String, CaseIterable, Sendable, Equatable {
     case garmin
     /// Oura ring. No open live health stream — proprietary, syncs to Oura's own app. The driver makes
     /// the detection attempt and then points honestly at file import.
+    case loopLife
     case oura
 
     /// Best-effort brand from an advertised name. Returns `nil` for an unrecognised name, OR for a name the
@@ -41,6 +42,7 @@ public enum ExperimentalBrand: String, CaseIterable, Sendable, Equatable {
         case .amazfit: return "Amazfit"
         case .miBand:  return "Mi Band"
         case .garmin:  return "Garmin"
+        case .loopLife: return "Loop Life"
         case .oura:    return "Oura"
         }
     }
@@ -72,6 +74,7 @@ public enum ExperimentalBrand: String, CaseIterable, Sendable, Equatable {
         case "Amazfit": self = .amazfit
         case "Mi Band": self = .miBand
         case "Garmin":  self = .garmin
+        case "Loop Life": self = .loopLife
         case "Oura":    self = .oura
         default:        return nil
         }

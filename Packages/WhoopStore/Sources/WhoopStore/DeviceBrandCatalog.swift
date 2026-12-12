@@ -45,6 +45,7 @@ public enum DeviceBrandCatalog {
     /// are otherwise disjoint across rows, so the remaining order is cosmetic.
     public static let all: [DeviceBrandSpec] = [
         // EXPERIMENTAL tier — custom-protocol or broadcast live sources, opt-in and best-effort.
+        DeviceBrandSpec(brand: "Loop Life", nameTokens: [], sourceKind: .huami, idPrefix: "looplife", canStreamLiveHR: false, isExperimentalTier: true),
         DeviceBrandSpec(brand: "Mi Band", nameTokens: ["mi band", "miband", "smart band", "xiaomi"],
                         sourceKind: .huami, idPrefix: "huami", canStreamLiveHR: true, isExperimentalTier: true),
         DeviceBrandSpec(brand: "Amazfit", nameTokens: ["amazfit", "zepp", "helio", "huami"],
@@ -73,6 +74,7 @@ public enum DeviceBrandCatalog {
     /// order. Twin of android `DeviceBrandCatalog.spec(forAdvertisedName:)`.
     public static func spec(forAdvertisedName name: String) -> DeviceBrandSpec? {
         let n = name.folding(options: .diacriticInsensitive, locale: nil).lowercased()
+        if n == "wp" { return spec(forBrand: "Loop Life") }
         return all.first { spec in spec.nameTokens.contains { n.contains($0) } }
     }
 

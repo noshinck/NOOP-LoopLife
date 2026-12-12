@@ -36,6 +36,7 @@ struct AddDeviceWizard: View {
         // EXPERIMENTAL tier — best-effort, clean-room, can't be hardware-verified here. Each fails to an
         // honest message and never fabricates data.
         case amazfit       // Amazfit / Zepp incl. Helio (Huami custom or standard HR)
+        case loopLife
         case miBand        // Xiaomi Mi Band (Huami; no-auth live HR path, honest message if auth needed)
         case garmin        // Garmin watch (standard Broadcast HR path + an enable hint)
         case oura          // Oura ring (factory-reset-and-adopt: NOOP installs its own key, becomes owner)
@@ -53,7 +54,7 @@ struct AddDeviceWizard: View {
         /// True for the EXPERIMENTAL tier (shown under a clearly-labelled "Experimental" heading).
         var isExperimental: Bool {
             switch self {
-            case .amazfit, .miBand, .garmin, .oura: return true
+            case .loopLife, .amazfit, .miBand, .garmin, .oura: return true
             default:                                return false
             }
         }
@@ -64,6 +65,7 @@ struct AddDeviceWizard: View {
         var experimentalBrand: ExperimentalBrand? {
             switch self {
             case .amazfit: return .amazfit
+            case .loopLife: return .loopLife
             case .miBand:  return .miBand
             case .garmin:  return .garmin
             case .oura:    return .oura
@@ -342,6 +344,7 @@ struct AddDeviceWizard: View {
             // actually read; none fabricates data.
             Text("Experimental").strandOverline().padding(.top, 8)
             experimentalTierNote
+            typeRow(.loopLife, icon: "applewatch", title: "Loop Life", subtitle: "Experimental Bluetooth connection; health decoding pending.")
             typeRow(.oura, icon: "circle.circle",
                     title: String(localized: "Oura ring"),
                     subtitle: String(localized: "Take over your ring locally. Beta. This replaces the Oura app."))
@@ -499,6 +502,8 @@ struct AddDeviceWizard: View {
                 String(localized: "NOOP reads live heart rate when the band exposes it. Some bands need a pairing we can't do yet. If so, we'll say so honestly."),
                 String(localized: "Experimental: this is best-effort. If live doesn't work, you can export from Zepp and import the file."),
             ]
+        case .loopLife:
+            return ["Close PodsFine and keep your band awake.", "Select WP when it appears.", "Health readings are not yet decoded."]
         case .miBand:
             return [
                 String(localized: "Wake your Mi Band and make sure it isn't connected to the Mi Fitness / Zepp Life app right now."),
@@ -1036,6 +1041,7 @@ struct AddDeviceWizard: View {
         case .hrStrap:           return "heart.circle"
         case .gymEquipment:      return "figure.run.treadmill"
         case .amazfit:           return "waveform.path.ecg.rectangle"
+        case .loopLife:          return "applewatch"
         case .miBand:            return "waveform.path.ecg"
         case .garmin:            return "applewatch"
         case .oura:              return "circle.circle"
@@ -1070,9 +1076,9 @@ struct AddDeviceWizard: View {
                 } onRescan: {
                     ftmsScanner.scan()
                 }
-            } else if type == .amazfit || type == .miBand {
+            } else if type == .amazfit || type == .miBand || type == .loopLife {
                 // EXPERIMENTAL Huami pick list (Amazfit / Zepp / Mi Band).
-                HuamiPickList(scanner: huamiScanner) { dev in
+                HuamiPickList(scanner: huamiScanner, loopOnly: type == .loopLife) { dev in
                     pickedHuami = dev
                     clearOtherPicks(except: type)
                     nameDraft = dev.name
@@ -1103,7 +1109,7 @@ struct AddDeviceWizard: View {
         switch keep {
         case .hrStrap, .garmin:    pickedHuami = nil; pickedMachine = nil; pickedOura = nil
         case .gymEquipment:        pickedStrap = nil; pickedHuami = nil; pickedOura = nil
-        case .amazfit, .miBand:    pickedStrap = nil; pickedMachine = nil; pickedOura = nil
+        case .loopLife, .amazfit, .miBand:    pickedStrap = nil; pickedMachine = nil; pickedOura = nil
         case .oura:                pickedStrap = nil; pickedMachine = nil; pickedHuami = nil
         default:                   pickedStrap = nil; pickedMachine = nil; pickedHuami = nil; pickedOura = nil
         }
@@ -1232,7 +1238,7 @@ struct AddDeviceWizard: View {
         switch type {
         case .whoop4, .whoop5mg: model.presentWhoopScan(model: type.whoopModel ?? .whoop4)
         case .gymEquipment:      ftmsScanner.scan()
-        case .amazfit, .miBand:  huamiScanner.scan()
+        case .loopLife, .amazfit, .miBand:  huamiScanner.scan()
         case .oura:              ouraScanner.scan()
         // Heart-rate strap AND Garmin both use the standard 0x180D scanner (Garmin Broadcast HR).
         case .hrStrap, .garmin:  hrScanner.scan()
@@ -1296,7 +1302,7 @@ struct AddDeviceWizard: View {
                 nickname: name == pickedHuami.name ? nil : name,
                 peripheralId: pickedHuami.id.uuidString,
                 sourceKind: brand.sourceKind,
-                capabilities: [.hr],
+                capabilities: brand == .loopLife ? [] : [.hr],
                 status: .paired,
                 addedAt: now, lastSeenAt: now)
         } else if let pickedMachine {
@@ -1401,6 +1407,7 @@ struct AddDeviceWizard: View {
         case .hrStrap:      return String(localized: "Heart-rate strap")
         case .gymEquipment: return String(localized: "Gym equipment")
         case .amazfit:      return "Amazfit / Zepp"
+        case .loopLife:     return "Loop Life"
         case .miBand:       return "Xiaomi Mi Band"
         case .garmin:       return String(localized: "Garmin watch")
         case .oura:         return String(localized: "Oura ring")
@@ -1576,16 +1583,18 @@ private struct FTMSPickList: View {
 
 private struct HuamiPickList: View {
     @ObservedObject var scanner: HuamiHRSource
+    let loopOnly: Bool
+    private var visible: [HuamiHRSource.DiscoveredDevice] { scanner.discovered.filter { ($0.name.uppercased() == "WP") == loopOnly } }
     let onSelect: (HuamiHRSource.DiscoveredDevice) -> Void
     let onRescan: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             ScanStatusBar(searching: scanner.scanning, onRescan: onRescan)
-            if scanner.discovered.isEmpty {
+            if visible.isEmpty {
                 SearchingCard()
             } else {
-                ForEach(scanner.discovered.sorted { $0.rssi > $1.rssi }) { dev in
+                ForEach(visible.sorted { $0.rssi > $1.rssi }) { dev in
                     DiscoveredRow(name: dev.name, subtitle: String(localized: "Experimental"), rssi: dev.rssi) {
                         onSelect(dev)
                     }

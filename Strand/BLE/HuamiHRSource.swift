@@ -67,6 +67,42 @@ public final class HuamiHRSource: NSObject, ObservableObject {
     /// When false (the wizard's discovery-only scanner) this source never writes `LiveState`.
     private let feedsLive: Bool
 
+    private static let loopService = CBUUID(string: "18AC")
+    private static let loopRX = CBUUID(string: "2AAC")
+    private static let loopTX = CBUUID(string: "2AAD")
+    private var loopWrite: CBCharacteristic?
+    private var loopVersion: UInt8 = 0
+    private var loopBuffer: [UInt8] = []
+    private var isLoop: Bool { deviceId.hasPrefix("looplife-") }
+
+    private func loopSend(_ p: CBPeripheral, header: UInt8, id: UInt8, version: UInt8, key: UInt8, value: UInt8) {
+        guard let ch = loopWrite else { return }
+        var b: [UInt8] = [header, 0, 6, 0, id, version, key, 0, 1, value]
+        b[3] = b.reduce(UInt8(0)) { $0 &+ $1 }
+        p.writeValue(Data(b), for: ch, type: ch.properties.contains(.write) ? .withResponse : .withoutResponse)
+    }
+
+    private func loopReceive(_ p: CBPeripheral, _ bytes: [UInt8]) {
+        loopBuffer += bytes
+        while loopBuffer.count >= 4 {
+            guard loopBuffer[0] == 0xDF || loopBuffer[0] == 0xFD else { loopBuffer.removeFirst(); continue }
+            let length = Int(loopBuffer[1]) * 256 + Int(loopBuffer[2]) + 4
+            guard length >= 9 && length <= 4096 else { loopBuffer.removeFirst(); continue }
+            guard loopBuffer.count >= length else { return }
+            let b = Array(loopBuffer.prefix(length)); loopBuffer.removeFirst(length)
+            guard Int(b[7]) * 256 + Int(b[8]) == length - 9 else { continue }
+            let valid = b.enumerated().filter { $0.offset != 3 }.reduce(UInt8(0)) { $0 &+ $1.element } == b[3]
+            guard b[0] == 0xDF else { continue }
+            if valid && b[4] == 0 && b[6] == 0 { loopVersion = b[5] }
+            loopSend(p, header: 0xFD, id: b[4], version: loopVersion, key: b[6], value: valid ? 0 : 3)
+            guard valid else { continue }
+            if b[4] == 0 && b[6] == 0 {
+                log("Loop Life: handshake complete, protocol version \(loopVersion)")
+                if feedsLive { live.connected = true }
+            }
+        }
+    }
+
     private var loggedFirstHR = false
     /// True once we've enabled notifications on EITHER HR characteristic, so the disconnect handler can
     /// tell "we never found an HR source" (→ honest needs-pairing note) from "the link just dropped".
@@ -258,7 +294,7 @@ extension HuamiHRSource: @preconcurrency CBCentralManagerDelegate {
         let name = advName ?? peripheral.name ?? ""
         // Keep only recognised Amazfit / Zepp / Mi Band devices — a broad scan sees everything nearby.
         guard let brand = ExperimentalBrand.recognise(name: name),
-              brand == .amazfit || brand == .miBand else { return }
+              brand == .amazfit || brand == .miBand || brand == .loopLife else { return }
         let id = peripheral.identifier
         let firstSight = seenPeripherals[id] == nil
         seenPeripherals[id] = peripheral
@@ -278,7 +314,8 @@ extension HuamiHRSource: @preconcurrency CBCentralManagerDelegate {
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         log("Huami: connected — discovering services")
         peripheral.delegate = self
-        peripheral.discoverServices([Self.stdHeartRateService, Self.huamiService, Self.batteryService])
+        loopWrite = nil; loopVersion = 0; loopBuffer.removeAll()
+        peripheral.discoverServices(isLoop ? [Self.loopService, Self.batteryService] : [Self.stdHeartRateService, Self.huamiService, Self.batteryService])
     }
 
     public func centralManager(_ central: CBCentralManager,
@@ -308,6 +345,13 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
             return
         }
         guard let services = peripheral.services else { return }
+        if isLoop {
+            for svc in services {
+                if svc.uuid == Self.loopService { peripheral.discoverCharacteristics([Self.loopRX, Self.loopTX], for: svc) }
+                if svc.uuid == Self.batteryService { peripheral.discoverCharacteristics([Self.batteryLevel], for: svc) }
+            }
+            return
+        }
         let hasStd = services.contains { $0.uuid == Self.stdHeartRateService }
         let hasHuami = services.contains { $0.uuid == Self.huamiService }
         // Prefer the standard SIG HR service; fall back to the Huami custom one.
@@ -341,6 +385,11 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
             peripheral.readValue(for: ch)
             if ch.properties.contains(.notify) { peripheral.setNotifyValue(true, for: ch) }
         }
+        if isLoop && service.uuid == Self.loopService {
+            loopWrite = chars.first { $0.uuid == Self.loopTX && ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse)) }
+            if loopWrite != nil, let rx = chars.first(where: { $0.uuid == Self.loopRX }) { peripheral.setNotifyValue(true, for: rx) }
+            return
+        }
         // Subscribe to whichever HR characteristic this band exposed.
         var subscribed = false
         for ch in chars where ch.uuid == Self.stdHeartRateMeasurement || ch.uuid == Self.huamiHeartRateMeasurement {
@@ -364,6 +413,10 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
     public func peripheral(_ peripheral: CBPeripheral,
                            didUpdateNotificationStateFor characteristic: CBCharacteristic,
                            error: Error?) {
+        if isLoop && characteristic.uuid == Self.loopRX {
+            if error == nil && characteristic.isNotifying { loopSend(peripheral, header: 0xDF, id: 0, version: 0, key: 0, value: 0) }
+            return
+        }
         guard characteristic.uuid == Self.stdHeartRateMeasurement ||
               characteristic.uuid == Self.huamiHeartRateMeasurement else { return }
         if let error = error {
@@ -386,6 +439,7 @@ extension HuamiHRSource: @preconcurrency CBPeripheralDelegate {
             }
             return
         }
+        if isLoop && characteristic.uuid == Self.loopRX { loopReceive(peripheral, [UInt8](value)); return }
         let bytes = [UInt8](value)
         let hr: Int?
         if characteristic.uuid == Self.stdHeartRateMeasurement {
