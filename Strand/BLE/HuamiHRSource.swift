@@ -72,6 +72,13 @@ public final class HuamiHRSource: NSObject, ObservableObject {
     private static let loopTX = CBUUID(string: "2AAD")
     private var loopWrite: CBCharacteristic?
     private var loopVersion: UInt8 = 0
+    private var loopStarted = false
+    private var loopMeasuring = false
+
+    private func loopReset() {
+        loopWrite = nil; loopVersion = 0; loopBuffer.removeAll()
+        loopStarted = false; loopMeasuring = false
+    }
     private var loopBuffer: [UInt8] = []
     private var isLoop: Bool { deviceId.hasPrefix("looplife-") }
 
@@ -79,10 +86,12 @@ public final class HuamiHRSource: NSObject, ObservableObject {
         guard let ch = loopWrite else { return }
         var b: [UInt8] = [header, 0, 6, 0, id, version, key, 0, 1, value]
         b[3] = b.reduce(UInt8(0)) { $0 &+ $1 }
+        log("Loop Life TX: " + b.map { String(format: "%02X", $0) }.joined())
         p.writeValue(Data(b), for: ch, type: ch.properties.contains(.write) ? .withResponse : .withoutResponse)
     }
 
     private func loopReceive(_ p: CBPeripheral, _ bytes: [UInt8]) {
+        log("Loop Life RX: " + bytes.map { String(format: "%02X", $0) }.joined())
         loopBuffer += bytes
         while loopBuffer.count >= 4 {
             guard loopBuffer[0] == 0xDF || loopBuffer[0] == 0xFD else { loopBuffer.removeFirst(); continue }
@@ -99,7 +108,31 @@ public final class HuamiHRSource: NSObject, ObservableObject {
             if b[4] == 0 && b[6] == 0 {
                 log("Loop Life: handshake complete, protocol version \(loopVersion)")
                 if feedsLive { live.connected = true }
+                if feedsLive && !loopStarted {
+                    loopStarted = true
+                    loopSend(p, header: 0xDF, id: 1, version: loopVersion, key: 1, value: 1)
+                    // Allow historical transfer to finish before starting a spot measurement.
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 15_000_000_000)
+                        guard let self, self.peripheral === p, self.loopStarted, !self.loopMeasuring else { return }
+                        self.loopStartMeasurement(p)
+                    }
+                }
+            } else if b[4] == 1 && b[6] == 3 && feedsLive && loopStarted {
+                loopStartMeasurement(p)
             }
+        }
+    }
+
+    private func loopStartMeasurement(_ p: CBPeripheral) {
+        guard !loopMeasuring else { return }
+        loopMeasuring = true
+        loopSend(p, header: 0xDF, id: 6, version: loopVersion, key: 4, value: 1)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            guard let self, self.peripheral === p, self.loopMeasuring else { return }
+            self.loopSend(p, header: 0xDF, id: 6, version: self.loopVersion, key: 4, value: 0)
+            self.loopMeasuring = false
         }
     }
 
@@ -195,7 +228,11 @@ public final class HuamiHRSource: NSObject, ObservableObject {
     public func stop() {
         stopScan()
         pendingConnectID = nil
-        if let p = peripheral { central.cancelPeripheralConnection(p) }
+        if let p = peripheral {
+            if isLoop && loopMeasuring { loopSend(p, header: 0xDF, id: 6, version: loopVersion, key: 4, value: 0) }
+            central.cancelPeripheralConnection(p)
+        }
+        loopReset()
         peripheral = nil
         loggedFirstHR = false
         enabledAnyHR = false
@@ -314,7 +351,7 @@ extension HuamiHRSource: @preconcurrency CBCentralManagerDelegate {
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         log("Huami: connected — discovering services")
         peripheral.delegate = self
-        loopWrite = nil; loopVersion = 0; loopBuffer.removeAll()
+        loopReset()
         peripheral.discoverServices(isLoop ? [Self.loopService, Self.batteryService] : [Self.stdHeartRateService, Self.huamiService, Self.batteryService])
     }
 
@@ -326,6 +363,7 @@ extension HuamiHRSource: @preconcurrency CBCentralManagerDelegate {
 
     public func centralManager(_ central: CBCentralManager,
                                didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        loopReset()
         log("Huami: disconnected\(error.map { " — \($0.localizedDescription)" } ?? " (clean)")")
         loggedFirstHR = false
         enabledAnyHR = false
