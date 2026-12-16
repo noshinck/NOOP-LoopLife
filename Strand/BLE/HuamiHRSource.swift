@@ -73,11 +73,14 @@ public final class HuamiHRSource: NSObject, ObservableObject {
     private var loopWrite: CBCharacteristic?
     private var loopVersion: UInt8 = 0
     private var loopStarted = false
+    private var loopDidMeasure = false
     private var loopMeasuring = false
+    private var loopMeasurementKey: UInt8 = 4
+    private var loopSession = UUID()
 
     private func loopReset() {
         loopWrite = nil; loopVersion = 0; loopBuffer.removeAll()
-        loopStarted = false; loopMeasuring = false
+        loopStarted = false; loopDidMeasure = false; loopMeasuring = false; loopSession = UUID()
     }
     private var loopBuffer: [UInt8] = []
     private var isLoop: Bool { deviceId.hasPrefix("looplife-") }
@@ -87,7 +90,7 @@ public final class HuamiHRSource: NSObject, ObservableObject {
         var b: [UInt8] = [header, 0, 6, 0, id, version, key, 0, 1, value]
         b[3] = b.reduce(UInt8(0)) { $0 &+ $1 }
         log("Loop Life TX: " + b.map { String(format: "%02X", $0) }.joined())
-        p.writeValue(Data(b), for: ch, type: ch.properties.contains(.write) ? .withResponse : .withoutResponse)
+        p.writeValue(Data(b), for: ch, type: ch.properties.contains(.writeWithoutResponse) ? .withoutResponse : .withResponse)
     }
 
     private func loopReceive(_ p: CBPeripheral, _ bytes: [UInt8]) {
@@ -105,6 +108,7 @@ public final class HuamiHRSource: NSObject, ObservableObject {
             if valid && b[4] == 0 && b[6] == 0 { loopVersion = b[5] }
             loopSend(p, header: 0xFD, id: b[4], version: loopVersion, key: b[6], value: valid ? 0 : 3)
             guard valid else { continue }
+            if feedsLive { loopDecodeHealth(b) }
             if b[4] == 0 && b[6] == 0 {
                 log("Loop Life: handshake complete, protocol version \(loopVersion)")
                 if feedsLive { live.connected = true }
@@ -112,26 +116,69 @@ public final class HuamiHRSource: NSObject, ObservableObject {
                     loopStarted = true
                     loopSend(p, header: 0xDF, id: 1, version: loopVersion, key: 1, value: 1)
                     // Allow historical transfer to finish before starting a spot measurement.
+                    let session = loopSession
                     Task { @MainActor [weak self] in
                         try? await Task.sleep(nanoseconds: 15_000_000_000)
-                        guard let self, self.peripheral === p, self.loopStarted, !self.loopMeasuring else { return }
+                        guard let self, self.peripheral === p, self.loopSession == session, self.loopStarted, !self.loopMeasuring else { return }
                         self.loopStartMeasurement(p)
                     }
                 }
-            } else if b[4] == 1 && b[6] == 3 && feedsLive && loopStarted {
+            } else if b[4] == 1 && b[6] == 3 && feedsLive && loopStarted && !loopMeasuring {
                 loopStartMeasurement(p)
             }
         }
     }
 
+    private func loopDecodeHealth(_ b: [UInt8]) {
+        guard b.count >= 13, b[5] == 4, b[4] == 3, b[6] == 0 || b[6] == 2 else { return }
+        let count = Int(b[11]) * 256 + Int(b[12])
+        guard b.count == 13 + 8 * count else { return }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let year = 2000 + Int((b[9] & 127) >> 1)
+        let month = Int(b[9] & 1) * 8 + Int(b[10] >> 5)
+        let day = Int(b[10] & 31)
+        guard (1...12).contains(month), (1...31).contains(day),
+              let date = calendar.date(from: DateComponents(year: year, month: month, day: day)),
+              calendar.component(.day, from: date) == day else { return }
+        for i in 0..<count {
+            let j = 13 + i * 8
+            let seconds = b[j..<j+4].reduce(0) { $0 * 256 + Int($1) }
+            guard seconds < 86400 else { continue }
+            let ts = Int(date.timeIntervalSince1970) + seconds
+            let age = Date().timeIntervalSince1970 - Double(ts)
+            guard age >= -120 else { continue }
+            let value = Int(b[j+7])
+            if b[6] == 0, (30...220).contains(value) {
+                persist(StandardHRMapping.samples(fromHR: value, rr: [], at: ts))
+                if age < 120 { live.heartRate = value; live.connected = true }
+                log("Loop Life HR: \(value) bpm at \(ts)")
+            } else if b[6] == 2, (1...100).contains(value) {
+                // Percent is not WHOOP raw optical ADC. Preserve as a typed event, not a fake ADC sample.
+                persist(Streams(events: [WhoopEvent(ts: ts, kind: "LOOPLIFE_SPO2_PERCENT", payload: ["percent": .string(String(value))])]))
+                log("Loop Life SpO2: \(value)% at \(ts)")
+            }
+        }
+    }
+
     private func loopStartMeasurement(_ p: CBPeripheral) {
-        guard !loopMeasuring else { return }
+        guard !loopMeasuring, !loopDidMeasure else { return }
+        loopDidMeasure = true
         loopMeasuring = true
+        loopMeasurementKey = 4
+        let session = loopSession
         loopSend(p, header: 0xDF, id: 6, version: loopVersion, key: 4, value: 1)
         Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 60_000_000_000)
-            guard let self, self.peripheral === p, self.loopMeasuring else { return }
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard let self, self.peripheral === p, self.loopSession == session, self.loopMeasuring else { return }
             self.loopSend(p, header: 0xDF, id: 6, version: self.loopVersion, key: 4, value: 0)
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard self.peripheral === p, self.loopSession == session else { return }
+            self.loopMeasurementKey = 6
+            self.loopSend(p, header: 0xDF, id: 6, version: self.loopVersion, key: 6, value: 1)
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard self.peripheral === p, self.loopSession == session else { return }
+            self.loopSend(p, header: 0xDF, id: 6, version: self.loopVersion, key: 6, value: 0)
             self.loopMeasuring = false
         }
     }
@@ -229,7 +276,7 @@ public final class HuamiHRSource: NSObject, ObservableObject {
         stopScan()
         pendingConnectID = nil
         if let p = peripheral {
-            if isLoop && loopMeasuring { loopSend(p, header: 0xDF, id: 6, version: loopVersion, key: 4, value: 0) }
+            if isLoop && loopMeasuring { loopSend(p, header: 0xDF, id: 6, version: loopVersion, key: loopMeasurementKey, value: 0) }
             central.cancelPeripheralConnection(p)
         }
         loopReset()

@@ -344,7 +344,7 @@ struct AddDeviceWizard: View {
             // actually read; none fabricates data.
             Text("Experimental").strandOverline().padding(.top, 8)
             experimentalTierNote
-            typeRow(.loopLife, icon: "applewatch", title: "Loop Life", subtitle: "Experimental Bluetooth connection; health decoding pending.")
+            typeRow(.loopLife, icon: "applewatch", title: "Loop Life", subtitle: "Experimental heart rate and blood oxygen spot measurements.")
             typeRow(.oura, icon: "circle.circle",
                     title: String(localized: "Oura ring"),
                     subtitle: String(localized: "Take over your ring locally. Beta. This replaces the Oura app."))
@@ -1302,7 +1302,7 @@ struct AddDeviceWizard: View {
                 nickname: name == pickedHuami.name ? nil : name,
                 peripheralId: pickedHuami.id.uuidString,
                 sourceKind: brand.sourceKind,
-                capabilities: brand == .loopLife ? [] : [.hr],
+                capabilities: [.hr],
                 status: .paired,
                 addedAt: now, lastSeenAt: now)
         } else if let pickedMachine {
